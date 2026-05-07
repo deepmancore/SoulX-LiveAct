@@ -25,6 +25,7 @@ from src.audio_analysis.wav2vec2 import Wav2Vec2Model
 from diffusers.utils import export_to_video
 
 from fp8_gemm import FP8GemmOptions, enable_fp8_gemm
+from fp4_gemm import FP4GemmOptions, enable_fp4_gemm
 
 
 torch.backends.cudnn.benchmark = True
@@ -115,6 +116,14 @@ def _parse_args():
         help="Use tensor-parallel WanModel (model_liveact/model_memory_tp.py). "
              "Supports world_size in {1,2,4,8}. Default uses Ulysses sequence "
              "parallelism (model_memory_sp.py), which only supports world_size <= 2.")
+    parser.add_argument(
+        "--fp4_gemm",
+        action="store_true",
+        default=False,
+        help="Wrap nn.Linear with NVFP4 W4A4 GEMM (Blackwell SM100+ only — "
+             "B100/B200/RTX 5090/6000). Mutually exclusive with --fp8_gemm. "
+             "Falls back to BF16 silently on unsupported GPUs unless "
+             "VLLM_USE_NVFP4_CT_EMULATIONS=1 is set for software emulation.")
 
     args = parser.parse_args()
 
@@ -230,6 +239,11 @@ def generate(args):
     # When re-enabled, this call must come AFTER shard_wan_model_for_tp above so that FP8Linear
     # wraps the rank-local weight tensors and quantizes only that rank's slice.
     # enable_fp8_gemm(wan_i2v_model, options=FP8GemmOptions())
+    # FP4 path (Blackwell only). Mutually exclusive with --fp8_gemm; both
+    # paths require vllm so the same cu13 caveat above applies. Wrap order
+    # is identical: must run AFTER shard_wan_model_for_tp.
+    if args.fp4_gemm:
+        enable_fp4_gemm(wan_i2v_model, options=FP4GemmOptions())
     if args.block_offload:
         for name, child in wan_i2v_model.named_children():
             if name != 'blocks':
