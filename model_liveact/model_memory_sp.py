@@ -31,6 +31,22 @@ except:
     USE_SAGEATTN = False
 from yunchang.kernels import AttnType
 
+# Pick the SP attention kernel by GPU compute capability. SAGE_FP8_SM90 is
+# the Hopper-only fast path (uses TMA/wgmma); on Blackwell (sm_100 datacenter
+# B100/B200/GB200, or sm_120/sm_121 RTX PRO 6000 / RTX 5090) sageattention
+# raises `SM90 kernel is not available` because those archs don't have the
+# sm_90 SASS. SAGE_FP8 is the generic FP8 cuda kernel that builds for any
+# arch in TORCH_CUDA_ARCH_LIST and dispatches by compute_cap at runtime.
+# Hopper performance is preserved; pre-Hopper / post-Hopper get the variant
+# that actually runs.
+def _select_sp_attn_type():
+    if not torch.cuda.is_available():
+        return AttnType.SAGE_FP8
+    major, minor = torch.cuda.get_device_capability(0)
+    return AttnType.SAGE_FP8_SM90 if (major, minor) == (9, 0) else AttnType.SAGE_FP8
+
+_SP_ATTN_TYPE = _select_sp_attn_type()
+
 __all__ = ['WanModel']
 
 
@@ -316,12 +332,20 @@ class WanSelfAttention(nn.Module):
             [[0, 3], [3, 7]] if end_idx == 14 * frame_seqlen else \
                 [[0, 3], [3, 7]] if end_idx == 22 * frame_seqlen else -1
 
-        x = xFuserLongContextAttention(attn_type=AttnType.SAGE_FP8_SM90)(
+        x = xFuserLongContextAttention(attn_type=_SP_ATTN_TYPE)(
             None,
             query=causal_rope_apply(q, grid_sizes, freqs, sp_size, sp_rank,
                                     start_frame=0 if end_idx == 6 * frame_seqlen else 6).type_as(v),
-            key=rope_apply(kv_cache["k"][:, kv_idx], grid_sizes, freqs, f_list=f_list, rope_list=rope_list).type_as(v),
-            value=kv_cache["v"][:, kv_idx],
+            # Use the bf16-dequantized k_cache / v_cache locals (computed
+            # above by _dequantize_kv_tensor when fp8_kv_cache=True) rather
+            # than the raw fp8 storage in kv_cache["k"] / kv_cache["v"].
+            # sageattention's strict SM90/FP8 kernels assert q.dtype ==
+            # k.dtype == v.dtype; passing fp8 here against a bf16 query
+            # crashes with "All tensors must have the same dtype". The
+            # single-GPU model_memory.py already uses the dequantized
+            # locals; this matches the SP variant to that pattern.
+            key=rope_apply(k_cache[:, kv_idx], grid_sizes, freqs, f_list=f_list, rope_list=rope_list).type_as(v),
+            value=v_cache[:, kv_idx],
             window_size=self.window_size
         )
 
